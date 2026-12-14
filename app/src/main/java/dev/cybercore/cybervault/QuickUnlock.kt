@@ -29,7 +29,7 @@ class QuickUnlockRecord(val iv: ByteArray, val ciphertext: ByteArray, val bootCo
     companion object {
         private val MAGIC = "CVQ1".toByteArray(Charsets.US_ASCII)
         private const val MAX_IV = 32
-        private const val MAX_CIPHERTEXT = 4096
+        private const val MAX_CIPHERTEXT = MAX_QUICK_UNLOCK_PASSWORD_BYTES + 16
 
         /** Null for anything that isn't exactly one well-formed record. */
         fun decode(bytes: ByteArray): QuickUnlockRecord? = try {
@@ -88,7 +88,13 @@ fun fingerprintStatusOf(code: Int): FingerprintStatus = when (code) {
     else -> FingerprintStatus.Unavailable
 }
 
-enum class DisableReason { PasswordChanged, Imported, FingerprintsChanged }
+enum class DisableReason { PasswordChanged, Imported, FingerprintsChanged, KeystoreError }
+
+/** Longest master password fingerprint unlock can hold: the record limit minus the 16-byte GCM tag. */
+const val MAX_QUICK_UNLOCK_PASSWORD_BYTES = 4096 - 16
+
+fun fitsQuickUnlock(password: String): Boolean =
+    password.toByteArray(Charsets.UTF_8).let { bytes -> (bytes.size <= MAX_QUICK_UNLOCK_PASSWORD_BYTES).also { bytes.fill(0) } }
 
 /** Keystore and biometric faults (checked, or runtime ProviderException) mean "can't use fingerprint", never a crash. */
 fun isKeystoreFailure(e: Throwable): Boolean =
@@ -143,6 +149,8 @@ class QuickUnlock(
                 "Fingerprint unlock turned off because a vault was imported. Turn it on again in Settings."
             DisableReason.FingerprintsChanged ->
                 "Fingerprint unlock turned off because the phone's fingerprints changed. Unlock with your master password, then turn it on again in Settings."
+            DisableReason.KeystoreError ->
+                "Fingerprint unlock turned off because the phone's secure key storage reported an error. Unlock with your master password, then turn it on again in Settings."
         }
     }
 }

@@ -105,7 +105,7 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
 
     fun unlock(password: String) = run {
         withContext(Dispatchers.Default) { vault.unlock(password) }
-        quick.onPasswordTyped()
+        withContext(Dispatchers.IO) { quick.onPasswordTyped() }
         refresh()
     }
 
@@ -122,9 +122,13 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
      * the vault file first, so a wrong one stores nothing and makes no key.
      */
     fun startFingerprintSetup(password: String, onCipher: (Cipher) -> Unit) = run {
+        if (!fitsQuickUnlock(password)) {
+            _state.update { it.copy(error = "That master password is too long for fingerprint unlock.") }
+            return@run
+        }
         withContext(Dispatchers.Default) { inspectVaultFile(vaultFile.absolutePath, password) }
         val cipher = try {
-            FingerprintKey.encryptCipher()
+            withContext(Dispatchers.Default) { FingerprintKey.encryptCipher() }
         } catch (e: Exception) {
             if (!isKeystoreFailure(e)) throw e
             quick.disable()
@@ -139,7 +143,7 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
         val plain = password.toByteArray(Charsets.UTF_8)
         try {
             val sealed = cipher.doFinal(plain)
-            quick.enable(cipher.iv, sealed)
+            withContext(Dispatchers.IO) { quick.enable(cipher.iv, sealed) }
             _state.update { fingerprintFields(it).copy(notice = "Fingerprint unlock is on.") }
         } catch (e: Exception) {
             if (!isKeystoreFailure(e)) throw e
@@ -157,13 +161,15 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
             FingerprintKey.decryptCipher(record.iv)
         } catch (e: Exception) {
             if (!isKeystoreFailure(e)) throw e
-            fingerprintsChanged()
+            fingerprintFailed(e)
             null
         }
     }
 
-    private fun fingerprintsChanged() {
-        val message = quick.disable(DisableReason.FingerprintsChanged)
+    /** Voided key (fingerprints changed) or any other Keystore fault: turn off and say which. */
+    private fun fingerprintFailed(e: Exception) {
+        val reason = if (e is FingerprintKeyGone) DisableReason.FingerprintsChanged else DisableReason.KeystoreError
+        val message = quick.disable(reason)
         _state.update { fingerprintFields(it).copy(error = message) }
     }
 
@@ -174,7 +180,7 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
             cipher.doFinal(record.ciphertext)
         } catch (e: Exception) {
             if (!isKeystoreFailure(e)) throw e
-            fingerprintsChanged()
+            fingerprintFailed(e)
             return
         }
         val password = String(plain, Charsets.UTF_8)
@@ -189,6 +195,11 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
             }
             refresh()
         }
+    }
+
+    /** The person backed out of the setup prompt: drop the unused key (the feature is still off). */
+    fun cancelFingerprintSetup() {
+        if (!quick.isEnabled()) quick.disable()
     }
 
     fun turnOffFingerprint() {
@@ -344,7 +355,12 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
     fun onForeground() {
         val since = backgroundedAt ?: return
         backgroundedAt = null
-        if (vault.isUnlocked() && SystemClock.elapsedRealtime() - since >= AUTO_LOCK_MS) lock()
+        if (vault.isUnlocked() && SystemClock.elapsedRealtime() - since >= AUTO_LOCK_MS) {
+            lock()
+        } else {
+            // A fingerprint may have been added or removed in system Settings meanwhile.
+            _state.update { fingerprintFields(it) }
+        }
     }
 
     override fun onCleared() {

@@ -149,4 +149,26 @@ class QuickUnlockTest {
         assertTrue(isKeystoreFailure(FingerprintKeyGone()))
         assertFalse(isKeystoreFailure(IllegalArgumentException("bug")))
     }
+
+    @Test
+    fun keystoreErrorHasItsOwnMessage() {
+        val q = quick()
+        q.enable(iv, ct)
+        assertEquals(
+            "Fingerprint unlock turned off because the phone's secure key storage reported an error. Unlock with your master password, then turn it on again in Settings.",
+            q.disable(DisableReason.KeystoreError),
+        )
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun passwordLengthLimitMatchesTheRecordLimit() {
+        assertTrue(fitsQuickUnlock("a".repeat(MAX_QUICK_UNLOCK_PASSWORD_BYTES)))
+        assertFalse(fitsQuickUnlock("a".repeat(MAX_QUICK_UNLOCK_PASSWORD_BYTES + 1)))
+        // Counted in UTF-8 bytes, not characters: "é" is 2 bytes.
+        assertFalse(fitsQuickUnlock("é".repeat(MAX_QUICK_UNLOCK_PASSWORD_BYTES / 2 + 1)))
+        // The longest allowed password still makes a record that decodes (GCM adds a 16-byte tag).
+        val longest = ByteArray(MAX_QUICK_UNLOCK_PASSWORD_BYTES + 16)
+        assertNotNull(QuickUnlockRecord.decode(QuickUnlockRecord(ByteArray(12), longest, 1).encode()))
+    }
 }

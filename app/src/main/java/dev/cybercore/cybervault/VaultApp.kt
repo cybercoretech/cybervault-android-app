@@ -76,6 +76,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -612,7 +613,8 @@ private fun SettingsScreen(model: VaultModel, state: VaultState) {
             state.fingerprintStatus == FingerprintStatus.NoneEnrolled -> "Add a fingerprint in the phone's settings first."
             else -> "This phone has no strong fingerprint sensor."
         }
-        SettingRow(Icons.Filled.Fingerprint, "Unlock with fingerprint", fingerprintDetail) {
+        val fingerprintUsable = state.fingerprintEnabled || state.fingerprintStatus == FingerprintStatus.Ready
+        SettingRow(Icons.Filled.Fingerprint, "Unlock with fingerprint", fingerprintDetail, enabled = fingerprintUsable) {
             when {
                 state.fingerprintEnabled -> model.turnOffFingerprint()
                 state.fingerprintStatus == FingerprintStatus.Ready -> settingUpFingerprint = true
@@ -658,7 +660,10 @@ private fun FingerprintSetupDialog(model: VaultModel, state: VaultState, onDismi
                         FingerprintKey.prompt(activity, cipher, "Turn on fingerprint unlock", { unlocked ->
                             model.finishFingerprintSetup(typed, unlocked)
                             onDismiss()
-                        }) { msg -> msg?.let(model::showError) }
+                        }) { msg ->
+                            model.cancelFingerprintSetup()
+                            msg?.let(model::showError)
+                        }
                     }
                 },
                 enabled = !state.busy && password.isNotEmpty(),
@@ -669,11 +674,17 @@ private fun FingerprintSetupDialog(model: VaultModel, state: VaultState, onDismi
 }
 
 @Composable
-private fun SettingRow(icon: androidx.compose.ui.graphics.vector.ImageVector, title: String, detail: String, onClick: () -> Unit) {
+private fun SettingRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    detail: String,
+    enabled: Boolean = true,
+    onClick: () -> Unit,
+) {
     Card(
         colors = CardDefaults.cardColors(containerColor = Neon.Panel),
         border = BorderStroke(1.dp, Neon.Line),
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
+        modifier = Modifier.fillMaxWidth().alpha(if (enabled) 1f else 0.45f).clickable(enabled = enabled, onClick = onClick),
     ) {
         Row(Modifier.padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
             Icon(icon, null, tint = Neon.Cyan)

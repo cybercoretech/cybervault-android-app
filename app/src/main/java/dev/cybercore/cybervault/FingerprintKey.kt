@@ -10,8 +10,8 @@ import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
-import android.security.keystore.StrongBoxUnavailableException
 import java.security.KeyStore
+import java.security.ProviderException
 import java.security.UnrecoverableKeyException
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -63,7 +63,8 @@ object FingerprintKey {
         deleteKey()
         val key = try {
             createKey(strongBox = true)
-        } catch (_: StrongBoxUnavailableException) {
+        } catch (_: ProviderException) {
+            // StrongBoxUnavailableException, or any other StrongBox fault: use the TEE instead.
             createKey(strongBox = false)
         }
         return Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key) }
@@ -74,6 +75,8 @@ object FingerprintKey {
         val key = try {
             keyStore().getKey(ALIAS, null) as? SecretKey
         } catch (_: UnrecoverableKeyException) {
+            null
+        } catch (_: ProviderException) {
             null
         } ?: throw FingerprintKeyGone()
         return try {

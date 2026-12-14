@@ -25,7 +25,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.GeneralSecurityException
 import javax.crypto.Cipher
 import java.time.LocalDate
 
@@ -57,7 +56,11 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
     private val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private var clearClipJob: Job? = null
     private var backgroundedAt: Long? = null
-    private val quick = QuickUnlock(QuickUnlockStore(File(app.filesDir, "quick-unlock.bin"))) { FingerprintKey.bootCount(app) }
+    private val quick = QuickUnlock(
+        QuickUnlockStore(File(app.filesDir, "quick-unlock.bin")),
+        bootCount = { FingerprintKey.bootCount(app) },
+        deleteKey = { FingerprintKey.deleteKey() },
+    )
 
     private fun fingerprintFields(s: VaultState): VaultState {
         val status = FingerprintKey.status(getApplication())
@@ -96,7 +99,6 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
             withContext(Dispatchers.Default) { vault.create(password) }
             // Leftovers from an earlier vault on this phone never count.
             quick.disable()
-            FingerprintKey.deleteKey()
             refresh()
         }
     }
@@ -123,8 +125,9 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
         withContext(Dispatchers.Default) { inspectVaultFile(vaultFile.absolutePath, password) }
         val cipher = try {
             FingerprintKey.encryptCipher()
-        } catch (e: GeneralSecurityException) {
-            FingerprintKey.deleteKey()
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
+            quick.disable()
             _state.update { it.copy(error = "Couldn't set up fingerprint unlock: ${e.message}") }
             return@run
         }
@@ -138,8 +141,9 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
             val sealed = cipher.doFinal(plain)
             quick.enable(cipher.iv, sealed)
             _state.update { fingerprintFields(it).copy(notice = "Fingerprint unlock is on.") }
-        } catch (e: GeneralSecurityException) {
-            FingerprintKey.deleteKey()
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
+            quick.disable()
             _state.update { it.copy(error = "Couldn't set up fingerprint unlock: ${e.message}") }
         } finally {
             plain.fill(0)
@@ -151,17 +155,14 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
         val record = quick.record() ?: return null
         return try {
             FingerprintKey.decryptCipher(record.iv)
-        } catch (_: FingerprintKeyGone) {
-            fingerprintsChanged()
-            null
-        } catch (_: GeneralSecurityException) {
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
             fingerprintsChanged()
             null
         }
     }
 
     private fun fingerprintsChanged() {
-        FingerprintKey.deleteKey()
         val message = quick.disable(DisableReason.FingerprintsChanged)
         _state.update { fingerprintFields(it).copy(error = message) }
     }
@@ -171,21 +172,27 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
         val record = quick.record() ?: return
         val plain = try {
             cipher.doFinal(record.ciphertext)
-        } catch (_: GeneralSecurityException) {
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
             fingerprintsChanged()
             return
         }
         val password = String(plain, Charsets.UTF_8)
         plain.fill(0)
         run {
-            withContext(Dispatchers.Default) { vault.unlock(password) }
+            try {
+                withContext(Dispatchers.Default) { vault.unlock(password) }
+            } catch (_: VaultException.WrongPassword) {
+                // The stored password is stale (the vault changed some other way): drop it.
+                _state.update { fingerprintFields(it).copy(error = quick.disable(DisableReason.PasswordChanged)) }
+                return@run
+            }
             refresh()
         }
     }
 
     fun turnOffFingerprint() {
         quick.disable()
-        FingerprintKey.deleteKey()
         _state.update { fingerprintFields(it).copy(notice = "Fingerprint unlock is off.") }
     }
 
@@ -194,7 +201,6 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
     /** The stored password no longer matches the vault: drop it and say why. */
     private fun dropFingerprint(reason: DisableReason): String? {
         if (!quick.isEnabled()) return null
-        FingerprintKey.deleteKey()
         return quick.disable(reason)
     }
 

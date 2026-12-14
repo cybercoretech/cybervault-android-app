@@ -13,6 +13,8 @@ import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
 import java.io.File
+import java.security.KeyStoreException
+import java.security.ProviderException
 
 class QuickUnlockTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -21,7 +23,7 @@ class QuickUnlockTest {
     private lateinit var file: File
     private fun quick(): QuickUnlock {
         file = File(tmp.root, "quick-unlock.bin")
-        return QuickUnlock(QuickUnlockStore(file)) { boot }
+        return QuickUnlock(QuickUnlockStore(file), bootCount = { boot })
     }
 
     private val iv = byteArrayOf(1, 2, 3)
@@ -113,5 +115,38 @@ class QuickUnlockTest {
         assertEquals(FingerprintStatus.NoneEnrolled, fingerprintStatusOf(BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED))
         assertEquals(FingerprintStatus.Unavailable, fingerprintStatusOf(BiometricManager.BIOMETRIC_ERROR_NO_HARDWARE))
         assertEquals(FingerprintStatus.Unavailable, fingerprintStatusOf(BiometricManager.BIOMETRIC_ERROR_HW_UNAVAILABLE))
+    }
+
+    @Test
+    fun disableClearsFileEvenWhenKeyDeleteFails() {
+        file = File(tmp.root, "quick-unlock.bin")
+        val q = QuickUnlock(QuickUnlockStore(file), { boot }) { throw KeyStoreException("keystore down") }
+        q.enable(iv, ct)
+        assertEquals(
+            "Fingerprint unlock turned off because the master password changed. Turn it on again in Settings.",
+            q.disable(DisableReason.PasswordChanged),
+        )
+        assertFalse(file.exists())
+        q.enable(iv, ct)
+        q.disable()
+        assertFalse(file.exists())
+    }
+
+    @Test
+    fun passwordTypedNeverThrowsAndTurnsOffWhenItCannotSave() {
+        val q = quick()
+        q.enable(iv, ct)
+        boot = 8
+        File(tmp.root, "quick-unlock.bin.tmp/blocker").apply { parentFile!!.mkdirs(); writeText("x") }
+        q.onPasswordTyped()
+        assertFalse(q.isEnabled())
+    }
+
+    @Test
+    fun keystoreRuntimeFailuresCountAsFingerprintFailures() {
+        assertTrue(isKeystoreFailure(ProviderException("strongbox fault")))
+        assertTrue(isKeystoreFailure(KeyStoreException("no keystore")))
+        assertTrue(isKeystoreFailure(FingerprintKeyGone()))
+        assertFalse(isKeystoreFailure(IllegalArgumentException("bug")))
     }
 }

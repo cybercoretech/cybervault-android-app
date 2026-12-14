@@ -7,6 +7,8 @@ import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.File
 import java.io.IOException
+import java.security.GeneralSecurityException
+import java.security.ProviderException
 
 /**
  * The master password, encrypted with the fingerprint key, plus the boot it
@@ -88,8 +90,16 @@ fun fingerprintStatusOf(code: Int): FingerprintStatus = when (code) {
 
 enum class DisableReason { PasswordChanged, Imported, FingerprintsChanged }
 
+/** Keystore and biometric faults (checked, or runtime ProviderException) mean "can't use fingerprint", never a crash. */
+fun isKeystoreFailure(e: Throwable): Boolean =
+    e is GeneralSecurityException || e is ProviderException || e is FingerprintKeyGone
+
 /** When fingerprint unlock is offered, and when it turns itself off. */
-class QuickUnlock(private val store: QuickUnlockStore, private val bootCount: () -> Int) {
+class QuickUnlock(
+    private val store: QuickUnlockStore,
+    private val bootCount: () -> Int,
+    private val deleteKey: () -> Unit = {},
+) {
     fun record(): QuickUnlockRecord? = store.load()
 
     fun isEnabled(): Boolean = record() != null
@@ -102,16 +112,30 @@ class QuickUnlock(private val store: QuickUnlockStore, private val bootCount: ()
 
     fun enable(iv: ByteArray, ciphertext: ByteArray) = store.save(QuickUnlockRecord(iv, ciphertext, bootCount()))
 
+    /** Never throws: an unlock must not fail because this small file couldn't be rewritten. */
     fun onPasswordTyped() {
         val r = record() ?: return
         val now = bootCount()
-        if (r.bootCount != now) store.save(QuickUnlockRecord(r.iv, r.ciphertext, now))
+        if (r.bootCount == now) return
+        try {
+            store.save(QuickUnlockRecord(r.iv, r.ciphertext, now))
+        } catch (_: IOException) {
+            disable()
+        }
     }
 
-    fun disable() = store.clear()
+    /** The stored password goes first; deleting the key is best effort. */
+    fun disable() {
+        store.clear()
+        try {
+            deleteKey()
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
+        }
+    }
 
     fun disable(reason: DisableReason): String {
-        store.clear()
+        disable()
         return when (reason) {
             DisableReason.PasswordChanged ->
                 "Fingerprint unlock turned off because the master password changed. Turn it on again in Settings."

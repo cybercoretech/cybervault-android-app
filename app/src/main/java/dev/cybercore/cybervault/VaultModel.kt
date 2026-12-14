@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import javax.crypto.Cipher
 import java.time.LocalDate
 
 enum class Phase { Setup, Locked, Unlocked }
@@ -37,6 +38,11 @@ data class VaultState(
     val notice: String? = null,
     /** An imported file waiting for its password before it replaces the vault. */
     val pendingImport: Boolean = false,
+    /** Fingerprint unlock is set up (a stored, encrypted password exists). */
+    val fingerprintEnabled: Boolean = false,
+    /** The Locked screen shows the fingerprint button. */
+    val fingerprintOffered: Boolean = false,
+    val fingerprintStatus: FingerprintStatus = FingerprintStatus.Unavailable,
 )
 
 /**
@@ -50,8 +56,18 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
     private val clipboard = app.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private var clearClipJob: Job? = null
     private var backgroundedAt: Long? = null
+    private val quick = QuickUnlock(
+        QuickUnlockStore(File(app.filesDir, "quick-unlock.bin")),
+        bootCount = { FingerprintKey.bootCount(app) },
+        deleteKey = { FingerprintKey.deleteKey() },
+    )
 
-    private val _state = MutableStateFlow(VaultState(phase = if (vault.exists()) Phase.Locked else Phase.Setup))
+    private fun fingerprintFields(s: VaultState): VaultState {
+        val status = FingerprintKey.status(getApplication())
+        return s.copy(fingerprintEnabled = quick.isEnabled(), fingerprintOffered = quick.isOffered(status), fingerprintStatus = status)
+    }
+
+    private val _state = MutableStateFlow(fingerprintFields(VaultState(phase = if (vault.exists()) Phase.Locked else Phase.Setup)))
     val state: StateFlow<VaultState> = _state.asStateFlow()
 
     private fun run(block: suspend () -> Unit) {
@@ -71,7 +87,7 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun refresh() {
         val entries = withContext(Dispatchers.Default) { vault.entries() }
-        _state.update { it.copy(phase = Phase.Unlocked, entries = entries) }
+        _state.update { fingerprintFields(it.copy(phase = Phase.Unlocked, entries = entries)) }
     }
 
     fun create(password: String, confirm: String) {
@@ -81,19 +97,111 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
         }
         run {
             withContext(Dispatchers.Default) { vault.create(password) }
+            // Leftovers from an earlier vault on this phone never count.
+            quick.disable()
             refresh()
         }
     }
 
     fun unlock(password: String) = run {
         withContext(Dispatchers.Default) { vault.unlock(password) }
+        quick.onPasswordTyped()
         refresh()
     }
 
     fun lock() {
         vault.lock()
         clearClipboardNow()
-        _state.update { VaultState(phase = Phase.Locked) }
+        _state.update { fingerprintFields(VaultState(phase = Phase.Locked)) }
+    }
+
+    fun showError(message: String) = _state.update { it.copy(error = message) }
+
+    /**
+     * Step 1 of turning fingerprint unlock on: check the master password against
+     * the vault file first, so a wrong one stores nothing and makes no key.
+     */
+    fun startFingerprintSetup(password: String, onCipher: (Cipher) -> Unit) = run {
+        withContext(Dispatchers.Default) { inspectVaultFile(vaultFile.absolutePath, password) }
+        val cipher = try {
+            FingerprintKey.encryptCipher()
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
+            quick.disable()
+            _state.update { it.copy(error = "Couldn't set up fingerprint unlock: ${e.message}") }
+            return@run
+        }
+        onCipher(cipher)
+    }
+
+    /** Step 2: the fingerprint unlocked [cipher]; store the encrypted password. */
+    fun finishFingerprintSetup(password: String, cipher: Cipher) = run {
+        val plain = password.toByteArray(Charsets.UTF_8)
+        try {
+            val sealed = cipher.doFinal(plain)
+            quick.enable(cipher.iv, sealed)
+            _state.update { fingerprintFields(it).copy(notice = "Fingerprint unlock is on.") }
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
+            quick.disable()
+            _state.update { it.copy(error = "Couldn't set up fingerprint unlock: ${e.message}") }
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    /** The cipher to hand to the prompt, or null (with a message) if fingerprint unlock can't be used. */
+    fun fingerprintUnlockCipher(): Cipher? {
+        val record = quick.record() ?: return null
+        return try {
+            FingerprintKey.decryptCipher(record.iv)
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
+            fingerprintsChanged()
+            null
+        }
+    }
+
+    private fun fingerprintsChanged() {
+        val message = quick.disable(DisableReason.FingerprintsChanged)
+        _state.update { fingerprintFields(it).copy(error = message) }
+    }
+
+    /** The fingerprint unlocked [cipher]: decrypt the password and unlock as usual. */
+    fun unlockWithFingerprint(cipher: Cipher) {
+        val record = quick.record() ?: return
+        val plain = try {
+            cipher.doFinal(record.ciphertext)
+        } catch (e: Exception) {
+            if (!isKeystoreFailure(e)) throw e
+            fingerprintsChanged()
+            return
+        }
+        val password = String(plain, Charsets.UTF_8)
+        plain.fill(0)
+        run {
+            try {
+                withContext(Dispatchers.Default) { vault.unlock(password) }
+            } catch (_: VaultException.WrongPassword) {
+                // The stored password is stale (the vault changed some other way): drop it.
+                _state.update { fingerprintFields(it).copy(error = quick.disable(DisableReason.PasswordChanged)) }
+                return@run
+            }
+            refresh()
+        }
+    }
+
+    fun turnOffFingerprint() {
+        quick.disable()
+        _state.update { fingerprintFields(it).copy(notice = "Fingerprint unlock is off.") }
+    }
+
+    private fun withNote(notice: String, extra: String?) = if (extra == null) notice else "$notice. $extra"
+
+    /** The stored password no longer matches the vault: drop it and say why. */
+    private fun dropFingerprint(reason: DisableReason): String? {
+        if (!quick.isEnabled()) return null
+        return quick.disable(reason)
     }
 
     fun reveal(label: String): String? = try {
@@ -130,7 +238,8 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
         }
         run {
             withContext(Dispatchers.Default) { vault.changePassword(current, new) }
-            _state.update { it.copy(notice = "Master password changed") }
+            val dropped = dropFingerprint(DisableReason.PasswordChanged)
+            _state.update { fingerprintFields(it).copy(notice = withNote("Master password changed", dropped)) }
             onDone()
         }
     }
@@ -184,8 +293,9 @@ class VaultModel(app: Application) : AndroidViewModel(app) {
         }
         importFile.delete()
         withContext(Dispatchers.Default) { vault.unlock(password) }
+        val dropped = dropFingerprint(DisableReason.Imported)
         refresh()
-        _state.update { it.copy(pendingImport = false, notice = "Imported $count entries") }
+        _state.update { it.copy(pendingImport = false, notice = withNote("Imported $count entries", dropped)) }
     }
 
     fun cancelImport() {

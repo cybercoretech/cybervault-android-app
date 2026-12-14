@@ -47,6 +47,7 @@ The script downloads the latest release and checks its **SHA-256** and, when `ap
 | 🛡️ **Vault** | Logins and other secrets: a label, the secret, an optional note (username, URL…). Search, reveal, copy, edit, delete. |
 | ⚒️ **Keysmith** | Random passwords (8–64 chars, choose the character sets, drop look-alikes) or EFF Large diceware passphrases (3–12 words, separator, caps), with a live entropy meter. Generate inside the add/edit form and tap **USE THIS**, or use the standalone Keysmith tab. |
 | 🔁 **Desktop round trip** | **Export** writes the encrypted vault file wherever you pick (it stays encrypted). **Import** checks the file's master password before replacing anything. Move vaults between the phone and `cybervault` on your computer. |
+| 👆 **Fingerprint unlock** | Optional. Strong fingerprints only (no face unlock). The master password is still needed after a restart, after fingerprints change, and after a password change or import. |
 | 🔑 **Master password** | At least 10 characters; change it any time (it re-encrypts the vault). No recovery if forgotten, by design. |
 
 ## 🧱 Security model
@@ -59,6 +60,7 @@ The script downloads the latest release and checks its **SHA-256** and, when `ap
 | 💾 **Safe saves** | Every change is saved immediately through a temp file plus atomic rename. The vault lives in app-private storage (dir `0700`, file `0600`); Android backup and device transfer are disabled. |
 | 🙈 **Screen** | `FLAG_SECURE` blocks screenshots, screen recording and the recents thumbnail in release builds. |
 | 📋 **Clipboard** | Copied secrets are flagged sensitive and cleared after 30 s, or on lock. Only CyberVault's own clip is ever wiped. |
+| 👆 **Fingerprint key** | The master password is encrypted with an Android Keystore key (AES-256-GCM, StrongBox when present) that works only right after a strong fingerprint, every time, and is voided when fingerprints change. The encrypted password stays in app-private storage and is never backed up. |
 | ⏱️ **Auto-lock** | Locks after 60 s in the background, or with the 🔒 button. Locking drops the decrypted entries and the password, which the Rust side zeroizes. |
 
 Read [`SECURITY.md`](SECURITY.md) and [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for what this does **not** protect against.
@@ -93,7 +95,7 @@ It reads `CYBERVAULT_RELEASE_*` from `~/Vaults/android/cybervault-release.env` a
 
 ## 🗺️ Roadmap
 
-- **0.2:** Android Autofill service; biometric quick-unlock on top of the master password.
+- **0.2:** Android Autofill service.
 - **Later:** sync through Holodrive; the main F-Droid catalog once builds are reproducible (it's already in the [Cybercore F-Droid repo](https://cybercoretech.github.io/fdroid/)).
 
 ## 🔗 Related

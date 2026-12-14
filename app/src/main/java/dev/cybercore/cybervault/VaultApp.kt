@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FileDownload
 import androidx.compose.material.icons.filled.FileUpload
+import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
@@ -75,6 +76,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -233,8 +235,32 @@ private fun UnlockScreen(model: VaultModel, state: VaultState) {
             enabled = !state.busy && password.isNotEmpty(),
             modifier = Modifier.fillMaxWidth(),
         ) { Text(if (state.busy) "DECRYPTING…" else "UNLOCK") }
+        if (state.fingerprintOffered) {
+            val activity = LocalContext.current.findActivity()
+            val askFingerprint = {
+                model.fingerprintUnlockCipher()?.let { cipher ->
+                    FingerprintKey.prompt(activity, cipher, "Unlock CyberVault", model::unlockWithFingerprint) { msg -> msg?.let(model::showError) }
+                }
+            }
+            // Open the prompt once each time the Locked screen appears; the button brings it back.
+            LaunchedEffect(Unit) { askFingerprint() }
+            OutlinedButton(onClick = { askFingerprint() }, enabled = !state.busy, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Fingerprint, null)
+                Spacer(Modifier.width(8.dp))
+                Text("UNLOCK WITH FINGERPRINT")
+            }
+        }
         if (state.busy) CircularProgressIndicator(color = Neon.Cyan)
     }
+}
+
+private fun android.content.Context.findActivity(): android.app.Activity {
+    var c = this
+    while (c is android.content.ContextWrapper) {
+        if (c is android.app.Activity) return c
+        c = c.baseContext
+    }
+    error("CyberVault's screens always run inside an Activity")
 }
 
 @Composable
@@ -571,6 +597,7 @@ private fun Generator(onUse: ((String) -> Unit)?, onCopy: ((String) -> Unit)?) {
 @Composable
 private fun SettingsScreen(model: VaultModel, state: VaultState) {
     var changing by remember { mutableStateOf(false) }
+    var settingUpFingerprint by remember { mutableStateOf(false) }
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/octet-stream")) { uri ->
         uri?.let(model::export)
     }
@@ -579,6 +606,18 @@ private fun SettingsScreen(model: VaultModel, state: VaultState) {
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         SettingRow(Icons.Filled.Key, "Change master password", "Re-encrypts the vault under a new password.") { changing = true }
+        val fingerprintDetail = when {
+            state.fingerprintEnabled -> "On. Tap to turn off. The master password is still needed after a restart."
+            state.fingerprintStatus == FingerprintStatus.Ready -> "Use your fingerprint instead of typing the master password."
+            state.fingerprintStatus == FingerprintStatus.NoneEnrolled -> "Add a fingerprint in the phone's settings first."
+            else -> "This phone has no strong fingerprint sensor."
+        }
+        SettingRow(Icons.Filled.Fingerprint, "Unlock with fingerprint", fingerprintDetail) {
+            when {
+                state.fingerprintEnabled -> model.turnOffFingerprint()
+                state.fingerprintStatus == FingerprintStatus.Ready -> settingUpFingerprint = true
+            }
+        }
         SettingRow(Icons.Filled.FileDownload, "Export vault file", "Saves the encrypted file, e.g. to move it to your desktop CyberVault.") {
             exportLauncher.launch("cybervault.cvlt")
         }
@@ -595,6 +634,38 @@ private fun SettingsScreen(model: VaultModel, state: VaultState) {
         )
     }
     if (changing) ChangePasswordDialog(model, state) { changing = false }
+    if (settingUpFingerprint) FingerprintSetupDialog(model, state) { settingUpFingerprint = false }
+}
+
+@Composable
+private fun FingerprintSetupDialog(model: VaultModel, state: VaultState, onDismiss: () -> Unit) {
+    var password by remember { mutableStateOf("") }
+    val activity = LocalContext.current.findActivity()
+    AlertDialog(
+        onDismissRequest = { if (!state.busy) onDismiss() },
+        title = { Text("Turn on fingerprint unlock") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("Type your master password once. Then touch the sensor.", style = MaterialTheme.typography.bodySmall)
+                SecretField(password, { password = it }, "Master password", enabled = !state.busy)
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val typed = password
+                    model.startFingerprintSetup(typed) { cipher ->
+                        FingerprintKey.prompt(activity, cipher, "Turn on fingerprint unlock", { unlocked ->
+                            model.finishFingerprintSetup(typed, unlocked)
+                            onDismiss()
+                        }) { msg -> msg?.let(model::showError) }
+                    }
+                },
+                enabled = !state.busy && password.isNotEmpty(),
+            ) { Text(if (state.busy) "CHECKING…" else "CONTINUE") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss, enabled = !state.busy) { Text("CANCEL") } },
+    )
 }
 
 @Composable
